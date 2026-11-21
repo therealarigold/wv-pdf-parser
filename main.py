@@ -10893,6 +10893,8 @@ def _og_webtax_hist_fetch(county, account, exact, have, pause):
     """WEB Tax Inquiry version of _og_hist_fetch -> (status, rows, tickets)"""
     base = WEBTAX_URLS[county]
     for attempt in (1, 2):
+        with _WT_LOCK:
+            reused = county in _WT_SESS
         try:
             op, raw = _wt_ready(county, pause)
         except Exception:
@@ -10930,12 +10932,19 @@ def _og_webtax_hist_fetch(county, account, exact, have, pause):
             if not more:
                 break
             rows += more
+        seen = set()
+        # 🛡️ only rows whose Account No IS the account asked for (a blank account is not trusted on WEB Tax)
+        rows = [r for r in rows if r["account"] == account
+                and not ((r["year"], r["ticket"]) in seen or seen.add((r["year"], r["ticket"])))]
+        if not rows and reused and attempt == 1:
+            # 11/21: a long-idle kept session can answer with an empty or stale grid (half the accounts came back
+            # "none" overnight while the same search found them fresh) -> one more try on a brand-new session
+            with _WT_LOCK:
+                _WT_SESS.pop(county, None)
+            continue
         with _WT_LOCK:
             _WT_SESS[county] = (op, res)
         break
-    seen = set()
-    rows = [r for r in rows if (r["account"] or account) == account
-            and not ((r["year"], r["ticket"]) in seen or seen.add((r["year"], r["ticket"])))]
     if not rows:
         return "none", [], []
     tickets = []
@@ -10949,7 +10958,7 @@ def _og_webtax_hist_fetch(county, account, exact, have, pause):
             except Exception:
                 continue
             d = _og_webtax_parse(page, r["year"], r["ticket"])
-            if d and d.get("account"):
+            if d and d.get("account") == account:           # 🛡️ the ticket page must carry the same account number
                 d.update({"year": r["year"], "ticket": r["ticket"]})
                 tickets.append(d)
     return "done", rows, tickets
