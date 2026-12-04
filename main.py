@@ -3691,6 +3691,14 @@ def _re_sb_upsert(table, rows, on_conflict, log=None):
     # A NO BID -> SOLD row has was_late_round_flip, an ordinary change does not,
     # a new cert has neither - so any batch holding a flip was thrown away whole.
     if table == 'wvsao_certs':
+        # 🛠 (Ari 12/4) the Auditor's list can show the same certificate twice (Kanawha / Barbour 2026-C, 12/3 + 12/4): two rows
+        # with the same key in one batch make Postgres refuse the WHOLE batch ("ON CONFLICT DO UPDATE command cannot affect
+        # row a second time"), so up to 500 new certs / status changes were lost every night. Keep the last copy of each.
+        uniq = {}
+        for r in rows: uniq[(r.get('year'), r.get('county'), r.get('cert_number'))] = r
+        if len(uniq) < len(rows):
+            print(f'[refresh] {len(rows) - len(uniq)} duplicate certificate row(s) in one batch - kept one of each', flush=True)
+            rows = list(uniq.values())
         keys = set()
         for r in rows: keys.update(r.keys())
         defaults = {'previous_status': None, 'status_changed_at': None, 'was_late_round_flip': False}
