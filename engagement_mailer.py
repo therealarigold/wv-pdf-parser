@@ -850,6 +850,86 @@ def _send_surplus(kind, oid, p):
     return "failed", "unknown kind " + kind
 
 
+# ── 🏢 County Surplus Recovery purchase agreement (Ari 12/4, mail_outbox 'csr_agreement_email'): CSR buys the person's share of
+# the surplus for 35%. Signed on paper in front of a notary, so the email carries a link to the printable agreement and the same
+# agreement as a PDF. Sent through Gold Standard (Ari's Google account) from ari@countysurplusrecovery.com; replies go to Marci.
+_CSR = {"name": "County Surplus Recovery, LLC", "addr": "1507 St. Marys Avenue, Parkersburg, WV 26101", "phone": "(304) 483-1455",
+        "email": "marci@countysurplusrecovery.com"}
+
+
+def csr_pdf(link):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        b = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+        try:
+            pg = b.new_page()
+            pg.goto(link + "&pdf=1", wait_until="networkidle", timeout=60000)
+            pg.wait_for_selector("#doc-ready", state="attached", timeout=30000)
+            pg.emulate_media(media="print")
+            return pg.pdf(format="Letter", print_background=True, prefer_css_page_size=True)
+        finally:
+            b.close()
+
+
+def send_csr_email(p):
+    e = _rpc("surplus_agreement_for_mail", {"p_id": p.get("id")}) or {}
+    if not e.get("id"):
+        return "failed", "agreement not found"
+    if e.get("status") != "sent":
+        return "skipped", "already " + str(e.get("status"))
+    f = e.get("fields") or {}
+    if f.get("route") != "csr":
+        return "failed", "not a County Surplus Recovery agreement"
+    to = (e.get("email") or "").strip()
+    if not to:
+        return "failed", "no email address"
+    name = (e.get("client_name") or "").strip()
+    first = name.split(" ")[0] if name else "there"
+    county = ((f.get("county") or "") + " County").strip()
+    link = e["link"].replace("/surplus-sign.html?", "/csr-agreement.html?")
+    esc = lambda v: html.escape(str(v or ""))
+    price = _money(f.get("price"))
+    subject = "Your purchase agreement — surplus funds, " + county
+    body = ("<div style=\"font:15px/1.55 -apple-system,'Segoe UI',Arial,sans-serif;color:#1f2937;max-width:560px\">"
+            "<div style='font:20px Georgia,serif;color:#14532d;border-bottom:2px solid #14532d;padding-bottom:6px;margin-bottom:16px'>" + esc(_CSR["name"]) + "</div>"
+            f"<p>Hi {esc(first)},</p>"
+            f"<p>Thank you for speaking with us about the surplus funds from the tax sale of the property in {esc(county)} "
+            f"(certificate {esc(f.get('cert_number'))}). Our purchase agreement is attached and ready to print. We offer <b>{esc(price)}</b> for your "
+            f"share, paid within 7 days after we receive your signed original and finish our checks.</p>"
+            + _button(link, "Open and print the agreement") +
+            "<p><b>How to sign it</b></p><ol style='padding-left:22px'>"
+            "<li>Print the agreement and read it carefully.</li>"
+            "<li>Write your initials at the bottom of every page.</li>"
+            "<li><b>Do not sign it yet.</b> Take it, with your photo ID, to a notary public and sign the signature page and Exhibit A in front of the notary.</li>"
+            f"<li>Mail the signed original to {esc(_CSR['name'])}, {esc(_CSR['addr'])}.</li></ol>"
+            f"<p>If you have any questions, reply to this email or call us at {esc(_CSR['phone'])}.</p>"
+            f"<p style='color:#6b7280;font-size:13px;margin-top:24px'>Marci · {esc(_CSR['name'])}<br>{esc(_CSR['addr'])} · {esc(_CSR['phone'])}</p></div>")
+    text = (f"Hi {first},\n\nOur purchase agreement for the surplus funds from {county} certificate {f.get('cert_number') or ''} is ready: {link}\n"
+            f"We offer {price} for your share, paid within 7 days after we receive your signed original and finish our checks.\n\n"
+            "1. Print it and read it.\n2. Initial the bottom of every page.\n3. Do not sign yet - sign in front of a notary public (bring photo ID).\n"
+            f"4. Mail the signed original to {_CSR['name']}, {_CSR['addr']}.\n\nQuestions: reply or call {_CSR['phone']}.\n\nMarci · {_CSR['name']}")
+    msg = {"sender": "csr", "to": to, "subject": subject, "html": body, "text": text, "bcc": _CSR["email"]}
+    try:
+        pdf = csr_pdf(link)
+        safe = "".join(c for c in (name or "seller") if c.isalnum() or c in " -_").strip().replace(" ", "-") or "seller"
+        msg["attachments"] = [{"filename": f"Purchase-Agreement-{safe}.pdf", "content": base64.b64encode(pdf).decode()}]
+    except Exception as ex:
+        print(f"[mailer] csr pdf failed (sending the link only): {str(ex)[:150]}", flush=True)
+    url = _env("GS_URL", "https://real-estate-app-hr1c.onrender.com").rstrip("/") + "/integrations/portal-email"
+    req = urllib.request.Request(url, data=json.dumps(msg).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "X-Portal-Secret": _env("PORTAL_INTEGRATION_SECRET"),
+                                          "User-Agent": "annelabes-portal/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            out = json.loads(r.read() or b"{}")
+        return "sent", "gold standard " + str(out.get("id") or "") + (" (GS TEST MODE)" if out.get("test_mode") else "") + (" +pdf" if msg.get("attachments") else " link only")
+    except urllib.error.HTTPError as ex:
+        err = ex.read().decode("utf-8", "replace")[:200]
+        return ("queued" if ex.code in (429, 500, 502, 503, 504) else "failed"), f"HTTP {ex.code}: {err}"
+    except urllib.error.URLError as ex:
+        return "queued", f"unreachable: {ex.reason}"
+
+
 # ── 🌐 annelabes.com contact form (Ari 10/17, mail_outbox 'site_contact'): to the office; "Reply" answers the visitor
 def send_site_contact(p):
     to = [x.strip() for x in _env("SITE_CONTACT_TO", "marci@annelabes.com").split(",") if x.strip()]
@@ -928,12 +1008,16 @@ def mailer_loop():
             kinds = (KINDS + ["paylink_email"] if _env("RESEND_API_KEY") else []) + (["make_paylink", "cancel_paylink"] if _env("SQUARE_ACCESS_TOKEN") else [])
             job = _rpc("engagement_outbox_next", {"p_kinds": kinds})
             if not job and _env("PORTAL_INTEGRATION_SECRET") and time.time() >= _GS_PAUSE[0]:
-                g = _rpc("mail_outbox_next", {"p_kinds": ["gs_call", "gs_diego", "gs_photo"]})
+                g = _rpc("mail_outbox_next", {"p_kinds": ["gs_call", "gs_diego", "gs_photo", "csr_agreement_email"]})
                 if g:
                     try:
                         # gs_diego (Ari 10/8): Diego tells a staff member something in the Gold Standard chat
                         # gs_photo (Ari 10/15): a certificate sent to Gold Standard as a photo job
-                        status, detail = send_gs_call(g["payload"] or {}, {"gs_diego": "/integrations/portal-diego", "gs_photo": "/integrations/photo-job"}.get(g.get("kind"), "/integrations/portal-call"))
+                        # csr_agreement_email (Ari 12/4): County Surplus Recovery agreement, sent by Gold Standard's Google email
+                        if g.get("kind") == "csr_agreement_email":
+                            status, detail = send_csr_email(g["payload"] or {})
+                        else:
+                            status, detail = send_gs_call(g["payload"] or {}, {"gs_diego": "/integrations/portal-diego", "gs_photo": "/integrations/photo-job"}.get(g.get("kind"), "/integrations/portal-call"))
                     except Exception as ex:
                         status, detail = "failed", str(ex)[:300]
                     _rpc("mail_outbox_done", {"p_id": g["id"], "p_status": status, "p_detail": detail})
