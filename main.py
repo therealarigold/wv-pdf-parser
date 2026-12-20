@@ -5100,6 +5100,17 @@ def _idx2_desc_match(a, b, need=2):
     return False
 
 
+def _fz_deed_of_record(county, cert):
+    """(book, page, source) of the deed on the parcel's own public record, or None. The assessor's record (MapWV
+    Assessment Detail) of the certificate's parcel - found by the parcel id, never by the owner's name."""
+    pid = _fz_rpc("fz_cert_pid", {"p_county": county, "p_cert": cert})
+    if not pid: return None
+    a = fetch_assessment_detail(pid) or {}
+    b, p = str(a.get("deed_book") or "").strip().lstrip("0"), str(a.get("deed_page") or "").strip().lstrip("0")
+    if b.isdigit() and p.isdigit(): return b, p, "assessor's record (MapWV)"
+    return None
+
+
 def _idx2_bare_lots(desc):
     """Lot numbers written with no LOT in front, the way some assessors write them: the numbers before the first word
     ('3 4 PLAT 2 S/D 86 101 TO 105 NORWOOD ADN' -> 3, 4; '13 DUNBAR & LOOMIS CITY PK ADN' -> 13)."""
@@ -5944,6 +5955,15 @@ def fernando_work_one():
         if not last and not firm:
             _fz_rpc("fernando_finish", {"p_county": county, "p_cert": cert, "p_status": "skipped", "p_reason": note})
             return True
+        # Ari 12/20 (Wood 2025-C-000247 was searched on the wrong lot): when the Auditor gives no deed, the assessor's record
+        # of THIS parcel names its deed book and page - ask it before looking for a deed by the owner's name.
+        deed_src = None
+        if not (run.get("book") and run.get("page")):
+            try:
+                rec = _fz_deed_of_record(county, cert)
+                if rec: run["book"], run["page"], deed_src = rec
+            except Exception as e:
+                print(f"deed of record: {county} {cert}: {e}")
         if county in BANK_COUNTIES:
             rep = bank_owner_report(county, last or "", first or "", run.get("book"), run.get("page"), desc=run.get("descr"), district=run.get("district"),
                                     middle=None if firm else fernando_owner_middle(run.get("owner")), firm=firm)
@@ -5951,6 +5971,7 @@ def fernando_work_one():
             rep = idx2_owner_report(county, last or "", first or "", run.get("book"), run.get("page"), desc=run.get("descr"),
                                     middle=None if firm else fernando_owner_middle(run.get("owner")), firm=firm, district=run.get("district"))
         if run.get("district"): rep["district"] = run["district"]
+        if deed_src: rep["deed_of_record"] = {"bookpage": f"{run['book']} @ {run['page']}", "source": deed_src}
         rep["owner_note"] = note
         rep["searched_as"] = firm or f"{last} {first}"
         if firm: rep["company"] = {"name": firm, "core": _idx2_firm_core(firm)}
