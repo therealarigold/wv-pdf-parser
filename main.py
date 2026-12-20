@@ -5090,7 +5090,21 @@ def _idx2_desc_match(a, b, need=2):
     """Same property by description: mineral numbers decide when both have them; else >= `need` shared non-generic words."""
     m = _idx2_same_mineral(a, b)
     if m: return m == "yes"
-    return len((_idx2_words(a) - _DESC_COMMON) & (_idx2_words(b) - _DESC_COMMON)) >= need
+    shared = (_idx2_words(a) - _DESC_COMMON) & (_idx2_words(b) - _DESC_COMMON)
+    if len(shared) >= need: return True
+    # Ari 12/20 (Wood 2025-C-000247): the assessor wrote "3 4 PLAT 2 S/D ... NORWOOD ADN", the deed index "LOTS 3 & 4
+    # REVISED PLAT NO 2 S/D NORWOOD ADN" - one shared name (the addition) plus the same lot numbers is the same property.
+    if any(not w.isdigit() for w in shared):
+        la, lb = _idx2_lots(a) | _idx2_bare_lots(a), _idx2_lots(b) | _idx2_bare_lots(b)
+        if la and lb and la & lb: return True
+    return False
+
+
+def _idx2_bare_lots(desc):
+    """Lot numbers written with no LOT in front, the way some assessors write them: the numbers before the first word
+    ('3 4 PLAT 2 S/D 86 101 TO 105 NORWOOD ADN' -> 3, 4; '13 DUNBAR & LOOMIS CITY PK ADN' -> 13)."""
+    m = _re_re.match(r"\s*((?:\d+[A-Z]?\s*(?:,|&|AND|-)?\s*)+)(?=[A-Z])", (desc or "").upper())
+    return set(_re_re.findall(r"\d+[A-Z]?", m.group(1))) if m else set()
 
 
 def _idx2_says_little(desc):
@@ -5463,10 +5477,17 @@ def idx2_owner_report(county, last, first, book=None, page=None, log=None, read=
             sim = sorted([r for r in buys if _idx2_desc_match(r["desc"], desc or "")], key=lambda r: _idx2_day(r["date"]), reverse=True)
             mineral = bool(_re_re.search(r"O\s*&\s*G|\bOIL\b|\bGAS\b|\bMIN(ERAL)?S?\b|\bCOAL\b", (desc or "").upper()))
             # a mineral interest is rarely the owner's latest purchase - only take a deed whose description matches
-            pick = sim or ([] if mineral else sorted(buys, key=lambda r: _idx2_day(r["date"]), reverse=True))
+            latest = [] if mineral else sorted(buys, key=lambda r: _idx2_day(r["date"]), reverse=True)
+            # Ari 12/20 (Wood 2025-C-000247: Michael Bowser has ~40 deeds, the latest one was another lot and the whole
+            # search was built on it): the latest purchase is only taken when it is the owner's ONLY purchase. Several
+            # purchases and none matches the description = no deed picked; staff choose it from the list.
+            pick = sim or (latest if len(latest) == 1 else [])
             if pick:
                 book, page = _idx2_bp(pick[0]["bookpage"])
                 found_deed = {"bookpage": pick[0]["bookpage"], "how": "similar description" if sim else "owner's latest purchase (check)"}
+            elif len(latest) > 1:
+                found_deed = {"bookpage": None, "how": "not identified - %d purchases, none matches the description" % len(latest),
+                              "candidates": [{"bookpage": r["bookpage"], "date": r["date"], "desc": r["desc"]} for r in latest[:12]]}
         # chain of title back from the deed at book/page
         chain, bp_check = [], None
         if book and page:
@@ -7319,7 +7340,8 @@ def bank_owner_report(county, last, first, book=None, page=None, desc=None, dist
     buys = [r for r in mine if _idx2_is_deed(r) and r["role"] == "GRANTEE" and not state_cert(r)]
     sim = sorted([r for r in buys if _idx2_desc_match(r["desc"], desc or "")], key=lambda r: _idx2_day(r["date"]), reverse=True)
     mineral = bool(_re_re.search(r"O\s*&\s*G|\bOIL\b|\bGAS\b|\bMIN(ERAL)?S?\b|\bCOAL\b", (desc or "").upper()))
-    pick = sim or ([] if mineral else sorted(buys, key=lambda r: _idx2_day(r["date"]), reverse=True))
+    latest = [] if mineral else sorted(buys, key=lambda r: _idx2_day(r["date"]), reverse=True)
+    pick = sim or (latest if len(latest) == 1 else [])        # several purchases, none matching: no deed picked (Ari 12/20)
     chain, seen = [], set()
     cur, how = pick[:1], ("similar description" if sim else "owner's latest purchase (check)")
     for _ in range(6):                                # back through the sellers' own purchases, bank only (no live requests)
