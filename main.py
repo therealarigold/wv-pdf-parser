@@ -2898,6 +2898,9 @@ class Handler(BaseHTTPRequestHandler):
         if not _auth_gate(self, path): return
         if path == "/counties":
             return self.respond({"success": True, "counties": get_county_registry()})
+        if path == "/phone-order-config":   # 📞 Square's card fields for the portal's Phone order window (phone_order.py)
+            import phone_order
+            return self.respond(phone_order.config())
 
         if path == "/proxy":
             from urllib.parse import parse_qs, urlparse
@@ -3188,6 +3191,10 @@ class Handler(BaseHTTPRequestHandler):
                 code, msg = handle_square_webhook(body, self.headers.get('x-square-hmacsha256-signature', ''))
                 self.send_response(code); self.send_header('Content-Type', 'text/plain'); self.end_headers()
                 self.wfile.write(msg.encode()); return
+
+            if path in ("/phone-order-charge", "/phone-order-check"):   # 📞 card on the phone (Ari 12/22, phone_order.py)
+                import phone_order
+                return self.respond(phone_order.handle(path, self.headers.get("Authorization") or "", body))
 
             if path == "/prereg-parse":
                 # Parse WVSAO Pre-Registration PDF using pdftotext -layout

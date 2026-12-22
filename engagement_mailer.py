@@ -27,7 +27,7 @@ import base64, hashlib, hmac, html, json, os, re, threading, time, urllib.reques
 from datetime import datetime, timezone, timedelta
 
 SB_URL = "https://uhunhyfgwvoknqnkzlmr.supabase.co"
-KINDS = ["agreement_email", "signed_copy_email"]   # + paylink_email / make_paylink when their keys are set
+KINDS = ["agreement_email", "signed_copy_email", "phone_invoice_email"]   # + paylink_email / make_paylink when their keys are set
 try:
     from zoneinfo import ZoneInfo
     ET = ZoneInfo("America/New_York")
@@ -289,12 +289,60 @@ def office_paid_email(job, client_email):
     return subject, html_, text
 
 
+def _receipt_line(f):
+    r = str(f.get("receipt_url") or "")
+    return (f"<p style='margin:8px 0 0'><a href='{html.escape(r, quote=True)}' style='color:{_NAVY}'>View or print your Square receipt</a></p>"
+            if r.startswith("https://") else "")
+
+
+def phone_invoice_email(e, f, name, n, prepaid):
+    """📞 The paid invoice after a card was charged on the phone (Ari 12/22). When the agreement is still to be signed online, the
+    same email carries the button to sign, so the client gets one email and not two."""
+    first = _first_name(name)
+    try: day = datetime.fromisoformat(str(prepaid.get("at")).replace("Z", "+00:00")).astimezone(ET)
+    except Exception: day = datetime.now(ET)
+    paid_on = day.strftime("%B ") + str(day.day) + day.strftime(", %Y")
+    amount = _money(prepaid.get("amount") or e.get("total"))
+    number = "PH-" + str(e.get("id") or "")[:8].upper()
+    certs = [c.strip() for c in (f.get("certificates") or "").replace(";", ",").split(",") if c.strip()]
+    line = lambda a, b, strong=False: (f"<tr><td style='padding:7px 0;border-top:1px solid #e5e7eb{';font-weight:700' if strong else ''}'>{a}</td>"
+                                       f"<td style='padding:7px 0;border-top:1px solid #e5e7eb;text-align:right;white-space:nowrap{';font-weight:700' if strong else ''}'>{b}</td></tr>")
+    bill = _box("Invoice " + number + " &mdash; PAID",
+                f"<div style='font-size:15px;color:{_MUTED}'>{html.escape(name)}" + (f"<br>{html.escape(f.get('address'))}" if f.get("address") else "")
+                + f"<br>Date: {paid_on}</div><table style='width:100%;border-collapse:collapse;margin-top:10px;font-size:16px'>"
+                + line(f"Title work, {n} certificate{'' if n == 1 else 's'} &times; $500", _money(e.get("total")))
+                + line("Paid" + (f" with {html.escape(str(prepaid.get('card')))}" if prepaid.get("card") else " by card"), "&minus;" + amount)
+                + line("Balance due", _money(max(0.0, float(e.get("total") or 0) - float(prepaid.get("amount") or 0))), True)
+                + "</table>" + _cert_list(certs) + _receipt_line(f))
+    signed = bool(e.get("signed_at"))
+    paper = (f.get("phone_order") or {}).get("sign") == "paper"
+    if signed:
+        step, step_text = "<p>We have your signed agreement, so we're starting your title work.</p>", "We have your signed agreement, so we're starting your title work."
+    elif paper:
+        step = _box("Last step: your signature", "Please sign the paper agreement and get it back to our office. We start your title work as soon as we have it.")
+        step_text = "Last step: please sign the paper agreement and get it back to our office. We start your title work as soon as we have it."
+    else:
+        step = _box("Last step: sign your agreement", "It takes about two minutes on your phone or computer. We start your title work as soon as it is signed."
+                    + _big_button(e["link"], "Review and sign"))
+        step_text = f"Last step: please review and sign your agreement. We start your title work as soon as it is signed:\n{e['link']}"
+    subject = f"Paid invoice {number}: {amount}" + ("" if signed or paper else ", please sign your agreement") + " | " + _brand()
+    body = f"<p>Hi{' ' + html.escape(first) if first else ''},</p><p>Thank you. We received your card payment of <b>{amount}</b>.</p>" + bill + step + _questions()
+    text = (f"Hi{' ' + first if first else ''},\n\nThank you. We received your card payment of {amount} on {paid_on}.\n\nInvoice {number}: PAID\n"
+            f"Title work, {n} certificate(s) x $500 = {_money(e.get('total'))}\n" + (f"Certificates: {', '.join(certs)}\n" if certs else "")
+            + (f"Receipt: {f.get('receipt_url')}\n" if str(f.get("receipt_url") or "").startswith("https://") else "")
+            + f"\n{step_text}\n\nMarci - {_brand()} - {_PHONE}")
+    return subject, _letter(body), text, None
+
+
 def build_email(kind, e):
     f = e.get("fields") or {}
     name = (e.get("client_name") or f.get("client_name") or "").strip()
     first = name.split(" ")[0] if name else "there"
     total, n = _money(e.get("total")), int(e.get("liens") or 0)
     liens = html.escape(f.get("certificates") or "")
+    prepaid = f.get("prepaid") or None          # 📞 card already charged on the phone (Ari 12/22)
+    if kind == "phone_invoice_email" or (kind == "agreement_email" and prepaid):
+        return phone_invoice_email(e, f, name, n, prepaid or {})
     if kind == "agreement_email":
         subject = "Please sign your agreement — %d tax lien%s (%s)" % (n, "" if n == 1 else "s", total)
         body = (f"<p>Hi {html.escape(first)},</p><p>Thank you for choosing us for your title work. Before we start, please review and sign our "
@@ -316,7 +364,10 @@ def build_email(kind, e):
         certs = [c.strip() for c in (f.get("certificates") or "").replace(";", ",").split(",") if c.strip()]
         order = _box("Your order", f"{n} certificate{'' if n == 1 else 's'} &times; $500 = <b>{total}</b>" + _cert_list(certs))
         bill_later = e.get("pay_by") == "bill_later" or e.get("status") == "bill_later"
-        if bill_later:
+        if prepaid:
+            pay = _box("Payment", f"<b>Paid &mdash; thank you.</b> We received your card payment of {_money(prepaid.get('amount'))}. We're starting your title work today."
+                       + _receipt_line(f))
+        elif bill_later:
             pay = _box("Payment", "Nothing to pay right now &mdash; <b>we're starting your title work today.</b>")
         elif e.get("pay_by") == "check":
             pay = _box("Payment", f"Please send your payment of <b>{total}</b> by check, or as arranged with our office. "
@@ -334,7 +385,10 @@ def build_email(kind, e):
                    "<li>We prepare your Notice to Redeem and file it with the State Auditor.</li>"
                    "<li>You can follow every step in your client portal &mdash; no need to call.</li></ol>")
         bid = e.get("bidder")
-        if e.get("portal_account"):
+        if prepaid and not e.get("portal_account"):
+            portal = _box("Your client portal", "We'll email you a green <b>Choose your password</b> button in a few minutes. Then signing in is 3 steps:"
+                          + _signin_steps(bid, "the one you choose from that email", e.get("email")))
+        elif e.get("portal_account"):
             portal = _box("Your client portal", "You already have an account. Sign in any time:" + _signin_steps(bid, "the one you already use", e.get("email"))
                           + _big_button(_PORTAL_LOGIN, "Open my client portal", _NAVY))
         elif e.get("hold_login"):
@@ -349,7 +403,7 @@ def build_email(kind, e):
         body = (f"<p>Hi{' ' + html.escape(hi) if hi else ''},</p><p>Thank you for choosing us. Your signed agreement is attached as a PDF for your records.</p>"
                 + order + pay + nxt + portal + _questions() + about)
         text = (f"Hi{' ' + hi if hi else ''},\n\nThank you for choosing us. Your signed agreement is attached.\n"
-                + (f"Pay {total} securely: {e['pay_link_url']}\n" if e.get("pay_link_url") and e.get("pay_by") not in ("check", "bill_later") and not bill_later else "")
+                + (f"Pay {total} securely: {e['pay_link_url']}\n" if not prepaid and e.get("pay_link_url") and e.get("pay_by") not in ("check", "bill_later") and not bill_later else "")
                 + f"Your agreement page: {e['link']}\nClient portal: portal.annelabes.com - username: your bidder number{(' ' + str(bid)) if bid else ''}\n"
                 + f"Questions & answers: {site}/faq.html\n\nMarci · {_brand()} · Parkersburg, West Virginia · {_PHONE}")
         pdf = signed_pdf(e)
@@ -449,6 +503,13 @@ def handle_square_webhook(raw, signature):
         return 200, "not completed"
     eng = _rpc("engagement_by_order", {"p_order_id": p["order_id"]})
     if not eng:
+        try:                        # 📞 a card charged on the phone carries the order's id itself (phone_order.py) - the backup if the page lost the answer
+            import phone_order
+            if phone_order.webhook_payment(p):
+                return 200, "ok"
+        except Exception as ex:
+            print("[square] phone order: " + str(ex)[:150], flush=True)
+            return 500, "try again"
         return 200, "not one of ours"
     amount = ((p.get("amount_money") or {}).get("amount") or 0) / 100.0
     method = "Square card"
