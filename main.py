@@ -11761,31 +11761,43 @@ _IDX2_ASK["lease"] = ("a recorded oil and gas lease (or its memorandum / amendme
 _LR_CHEAP = os.environ.get("LEASE_READ_MODEL", "claude-sonnet-5")
 
 
-def _lr_detail(pg, bookpage, doc=None):
+def _lr_shows(rows, det, changed):
+    """Do the boxes under the grid show the lease of these grid rows? Every name of the lease is there and the boxes changed
+    (or the description is the lease's own); or at least one name + its own description and the boxes changed. The same
+    company alone is never enough (one gas company signs thousands of leases)."""
+    norm = lambda t: _re_re.sub(r"[^A-Z0-9]", "", _re_re.sub(r"^\s*DESCRIPTION\s|\s*ADDITIONAL\.*\s*$", "", (t or "").upper()))
+    shown = [norm(" ".join(x for x in n if x)) for n in (det.get("names") or [])]
+    want = set(w for w in (norm(r.get("name")) for r in rows) if len(w) >= 3)
+    if not shown or not want: return False
+    hit = [w for w in want if any(w in x for x in shown)]
+    d = norm(next((r.get("desc") for r in rows if r.get("desc")), ""))
+    own = bool(d) and d in norm(det.get("description"))
+    return (len(hit) == len(want) and (own or changed)) or (bool(hit) and own and changed)
+
+
+def _lr_detail(pg, bookpage, doc=None, instrument=None):
     """The index boxes for the paper at 'BOOK @ PAGE' + its image id (one Book & Page search + one click)."""
     b, pgno = _idx2_bp(bookpage)
     if not b: return None, None
     pg._fz_quick = True        # one search + one click, as described above (the older layout clicked every row: ~15 more visits)
-    try: found = _idx2_search(pg, 2, {"txtBook": b, "txtPage": pgno}, "txtPage", max_pages=1)
+    try: found = _idx2_search(pg, 2, {"txtBook": b, "txtPage": pgno}, "txtPage", max_pages=4)
     finally: pg._fz_quick = False
     rows = [r for r in found if _idx2_bp(r["bookpage"]) == (b, pgno)]
     if doc: rows = [r for r in rows if r["doc"].upper() == doc.upper()] or rows
+    if instrument:      # 12/25: several papers can sit at one book @ page (deed book, lease book ...) - only this lease's own number counts
+        rows = [r for r in found if (r["instrument"] or "").strip() == str(instrument).strip()]
     if not rows: return None, None
-    # 12/25: when the site did not react to the click, the boxes still showed the lease read BEFORE this one. Now the boxes
-    # must have changed AND name this lease's own people; else another line of the same lease is clicked, else it is refused.
-    norm = lambda t: _re_re.sub(r"[^A-Z0-9]", "", (t or "").upper())
+    # 12/25: when the site did not react to the click, the boxes still showed the lease read BEFORE this one (5,329 leases were
+    # saved with another lease's names). The boxes must now show THIS lease (_lr_shows); else click again, else refuse.
     same = [r for r in rows if r["instrument"] == rows[0]["instrument"]]
-    want = [norm(r.get("name")) for r in same if len(norm(r.get("name"))) >= 3]
-    prev, tries = pg.evaluate(_IDX2_DETAIL), same[:3] + same[:1]
-    for r in tries:
+    prev = pg.evaluate(_IDX2_DETAIL)
+    for r in same[:3] + same[:1]:
         pg.locator("#" + r["_rid"]).locator("td").nth(3).click()
         for _ in range(24):
             pg.wait_for_timeout(250)
             if pg.evaluate("() => (window.grdNames && grdNames.InCallback()) || grd.InCallback()"): continue
             det = pg.evaluate(_IDX2_DETAIL)
-            if det == prev or not det.get("names"): continue
-            shown = [norm(" ".join(x for x in n if x)) for n in det["names"]]
-            if want and not any(w in x or (len(x) >= 8 and x in w) for w in want for x in shown): continue
+            if not _lr_shows(same, det, det != prev): continue
             det["names"] = [" ".join(x for x in n if x) for n in det["names"]]
             return det, rows[0].get("image_id")
     raise RuntimeError("the county page kept showing another paper's details")
@@ -11875,7 +11887,7 @@ def _lr_respot(n=20):
 
 
 def _lr_one(ctx, pg, county, url, job):
-    det, image_id = _lr_detail(pg, job.get("book_page"), job.get("doc_type"))
+    det, image_id = _lr_detail(pg, job.get("book_page"), job.get("doc_type"), job.get("instrument"))
     if det is None:
         return {"status": "failed", "error": "not found by book & page in the county index"}
     text = " ".join([det.get("description") or "", det.get("legal") or ""]).strip()
