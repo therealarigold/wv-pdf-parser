@@ -364,9 +364,12 @@ def build_email(kind, e):
         certs = [c.strip() for c in (f.get("certificates") or "").replace(";", ",").split(",") if c.strip()]
         order = _box("Your order", f"{n} certificate{'' if n == 1 else 's'} &times; $500 = <b>{total}</b>" + _cert_list(certs))
         bill_later = e.get("pay_by") == "bill_later" or e.get("status") == "bill_later"
+        paid = e.get("status") == "paid"        # paid before signing (office invoice / check): never ask for the money again (Ari 12/25)
         if prepaid:
             pay = _box("Payment", f"<b>Paid &mdash; thank you.</b> We received your card payment of {_money(prepaid.get('amount'))}. We're starting your title work today."
                        + _receipt_line(f))
+        elif paid:
+            pay = _box("Payment", "<b>Paid &mdash; thank you.</b> There is nothing more to pay." + _receipt_line(f))
         elif bill_later:
             pay = _box("Payment", "Nothing to pay right now &mdash; <b>we're starting your title work today.</b>")
         elif e.get("pay_by") == "check":
@@ -393,7 +396,7 @@ def build_email(kind, e):
                           + _big_button(_PORTAL_LOGIN, "Open my client portal", _NAVY))
         elif e.get("hold_login"):
             portal = _box("Your client portal", "Our office will email you your client portal access shortly.")
-        elif bill_later:
+        elif bill_later or paid:
             portal = _box("Your client portal", "We'll email you a green <b>Choose your password</b> button shortly. Then signing in is 3 steps:"
                           + _signin_steps(bid, "the one you choose from that email", e.get("email")))
         else:
@@ -403,7 +406,7 @@ def build_email(kind, e):
         body = (f"<p>Hi{' ' + html.escape(hi) if hi else ''},</p><p>Thank you for choosing us. Your signed agreement is attached as a PDF for your records.</p>"
                 + order + pay + nxt + portal + _questions() + about)
         text = (f"Hi{' ' + hi if hi else ''},\n\nThank you for choosing us. Your signed agreement is attached.\n"
-                + (f"Pay {total} securely: {e['pay_link_url']}\n" if not prepaid and e.get("pay_link_url") and e.get("pay_by") not in ("check", "bill_later") and not bill_later else "")
+                + (f"Pay {total} securely: {e['pay_link_url']}\n" if not prepaid and not paid and e.get("pay_link_url") and e.get("pay_by") not in ("check", "bill_later") and not bill_later else "")
                 + f"Your agreement page: {e['link']}\nClient portal: portal.annelabes.com - username: your bidder number{(' ' + str(bid)) if bid else ''}\n"
                 + f"Questions & answers: {site}/faq.html\n\nMarci · {_brand()} · Parkersburg, West Virginia · {_PHONE}")
         pdf = signed_pdf(e)
@@ -486,7 +489,17 @@ def cancel_paylink(job_id, e):
 
 
 def handle_square_webhook(raw, signature):
-    """Square -> POST /square-webhook. Checks Square's signature, then marks the agreement paid."""
+    """Square -> POST /square-webhook. If anything goes wrong while recording a payment, Square is told "try again"
+    and sends it again later (Ari 12/25: it was told "received", so the payment was lost). The same payment counts once."""
+    try:
+        return _square_webhook(raw, signature)
+    except Exception as ex:
+        print("[square] NOT recorded, Square will send it again: " + type(ex).__name__ + " " + str(ex)[:150], flush=True)
+        return 500, "try again"
+
+
+def _square_webhook(raw, signature):
+    """Checks Square's signature, then marks the agreement paid."""
     key = _env("SQUARE_WEBHOOK_SIGNATURE_KEY")
     if not key:
         return 503, "webhook signature key not set"
