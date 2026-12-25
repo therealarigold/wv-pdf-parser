@@ -436,6 +436,21 @@ def fetch_mapwv_owner(mapwv_url, county_key, map_num, parcel_num):
 
 # ── MAPWV ASSESSMENT DETAIL LOOKUP ───────────────────────────────────────────
 
+def _assess_book_page(clean_html):
+    """The exact 'Book / Page' cell of the assessor's record, letters kept ('WB66 / 669' = will book 66). ('', '') when the
+    cell is empty. Before 12/25 a book number with letters was skipped and a date or another sale's number was taken."""
+    for tr in re.finditer(r'<tr[^>]*>(.*?)</tr>', clean_html, re.S | re.I):
+        ths = re.findall(r'<th[^>]*>(.*?)</th>', tr.group(1), re.S | re.I)
+        k = next((i for i, h in enumerate(ths) if re.search(r'Book\s*/\s*Page', h, re.I)), None)
+        if k is None: continue
+        nxt = re.search(r'<tr[^>]*>(.*?)</tr>', clean_html[tr.end():], re.S | re.I)
+        tds = re.findall(r'<td[^>]*>(.*?)</td>', nxt.group(1), re.S | re.I) if nxt else []
+        cell = re.sub(r'<[^>]+>', '', tds[k]).strip() if k < len(tds) else ''
+        m = re.match(r'([A-Za-z]{0,4}\s?\d+[A-Za-z]?)\s*/\s*(\d+[A-Za-z]?)$', cell)
+        return (re.sub(r'\s+', '', m.group(1)).upper(), m.group(2)) if m else ('', '')
+    return '', ''
+
+
 def fetch_assessment_detail(map_pid):
     """
     Fetch MapWV Assessment Detail page and parse all fields.
@@ -513,12 +528,7 @@ def fetch_assessment_detail(map_pid):
             result['tax_class'] = m.group(1).strip()
 
         # ── Book / Page ────────────────────────────────────────────
-        m = re.search(r'Book\s*/\s*Page\s*</th>.*?<td[^>]*>\s*(\d+)\s*/\s*(\d+)', clean_html, re.I|re.DOTALL)
-        if not m:
-            m = re.search(r'>(\d{3,})\s*/\s*(\d{2,})<', clean_html)
-        if m:
-            result['deed_book'] = m.group(1).strip()
-            result['deed_page'] = m.group(2).strip()
+        result['deed_book'], result['deed_page'] = _assess_book_page(clean_html)
 
         # ── Legal description ──────────────────────────────────────
         m = re.search(r'Legal\s*Description\s*</th>.*?<td[^>]*>\s*([^<]{5,})', clean_html, re.I|re.DOTALL)
