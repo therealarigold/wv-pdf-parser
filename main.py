@@ -4537,7 +4537,7 @@ def _idx2_rows(pg):
         d["image_id"], d["_rid"] = r["img"], r["rid"]
         d["desc"] = _re_re.sub(r"^Description\s+", "", d.get("desc", ""))
         out.append(d)
-    if "other" not in hdr:
+    if "other" not in hdr and not getattr(pg, "_fz_quick", False):      # the lease reader needs no other party (12/25)
         clicks = 0
         for d in out:
             if clicks >= 60 or not _IDX2_NEEDS_PARTY.search(d["doc"].upper() + " "): continue
@@ -5000,6 +5000,7 @@ def _idx2_row_array(r):
 def _idx2_bank_rows(pg, fields, rows, key=None):
     """🗂 Every search Fernando does on a county site goes into our bank too (Ari 2026-10-02) - the bank stays fresher
     between the weekly sweeps, and the next question about that name is answered from our copy."""
+    if getattr(pg, "_fz_quick", False): return              # quick rows have no other party - never over a full copy
     county = getattr(pg, "_fz_county", "")
     arr = [_idx2_row_array(r) for r in (rows or []) if r.get("instrument")]
     if not county or not arr: return
@@ -10429,6 +10430,62 @@ class SaoHttp:
         if "pdf" not in ctype: raise ValueError("not a PDF")
         return raw
 
+    def dlc_images(self, code, cert):
+        """🆕 (Ari 11/29) one old sheriff-era certificate's papers: Deputy Land Commissioner search by certificate number ->
+        View Images (LandDocImgList) -> every paper. Returns [(label, date committed, pdf bytes)], or None without images.
+        Tested 11/29 on Doddridge 092211: 7 papers (approval letter + receipt, rejected bid, NTR invoice + letter, deed
+        invoice, deed to county, clerk payment), all scans, served at /CountyCollections/Document.aspx after each View."""
+        import urllib.parse
+        P = self.DLC_P
+        self._page(SAO_URL)
+        self._post({P + "ddlCounties": code, P + "tbCertNo": cert, P + "ddPageSize": "100", P + "btnSearch": "Search",
+                    "__EVENTTARGET": "", "__EVENTARGUMENT": ""})
+        if not any(r["cert_no"] == cert for r in self.dlc_parse(code)["rows"]):
+            raise ValueError(f"certificate {cert} not found in the old-sales search")
+        h = self.html.replace("&#39;", "'")
+        i = h.find(">" + cert + "<")
+        m = _re_re.search(r"__doPostBack\('([^']*lbViewImages)','([^']*)'\)", h[i:] if i >= 0 else h)
+        if not m: return None
+        self._post({"__EVENTTARGET": m.group(1), "__EVENTARGUMENT": m.group(2)})
+        rows = _re_re.findall(r'name="([^"]*btnViewImage)".*?<td[^>]*>([^<]*)</td>\s*<td[^>]*>([^<]*)</td>', self.html, _re_re.S)
+        if not rows: raise ValueError("the image list page showed no papers")
+        list_form, list_url, list_html = self.form, self.url, self.html
+        out = []
+        for btn, label, date in rows:
+            self.form, self.url, self.html = list_form, list_url, list_html      # every View posts from the image list
+            self._post({btn: "View", "__EVENTTARGET": "", "__EVENTARGUMENT": ""})
+            w = _re_re.search(r"window\.open\('([^']+)'", self.html)
+            raw, ctype = self._go(urllib.parse.urljoin(self.url, w.group(1) if w else "Document.aspx"))
+            if raw[:4] != b"%PDF": raise ValueError(f"{label.strip()}: not a PDF ({ctype})")
+            out.append((_re_re.sub(r"\s+", " ", label).strip(), date.strip(), raw))
+            __import__("time").sleep(0.7)                   # gentle between papers
+        return out
+
+
+def _dlc_upload(path, data):
+    """original scan -> private storage bucket dlc-img (kept for later / a better OCR one day)"""
+    hdr = {k: v for k, v in _RE_HEADERS.items() if k.lower() != "content-type"}
+    req = _re_ur.Request(f"{_RE_SUPABASE_URL}/storage/v1/object/dlc-img/{path}", data=data, method="POST",
+                         headers=dict(hdr, **{"Content-Type": "application/pdf", "x-upsert": "true"}))
+    _re_ur.urlopen(req, timeout=300).read()
+
+
+def sao_read_dlc_img(site, job):
+    """🆕 (Ari 11/29) every paper of one old-sales certificate -> storage (original) + dlc_doc rows; the OCR helper on the
+    office PC (dlc_ocr.py) turns each page into text afterwards, so the Auditor turn is not held by OCR."""
+    import io, pypdf
+    county, cert = job["county"], job["cert"]
+    docs = site.dlc_images(job["code"], cert)
+    if docs is None: return {"kind": "dlc_img", "county": county, "cert": cert, "status": "none", "error": "no 'View Images' for this certificate"}
+    out = []
+    for idx, (label, date, raw) in enumerate(docs):
+        try: pages = len(pypdf.PdfReader(io.BytesIO(raw)).pages)
+        except Exception: pages = None
+        path = f"{county}/{cert}/{idx}.pdf"
+        _dlc_upload(path, raw)
+        out.append({"idx": idx, "label": label, "committed": date, "pages": pages, "bytes": len(raw), "path": path})
+    return {"kind": "dlc_img", "county": county, "cert": cert, "status": "done", "docs": out}
+
 
 def sao_read_cert(site, job):
     county, cert, year, wv = job["county"], job["cert"], job.get("year"), job.get("wv_status") or ""
@@ -10632,7 +10689,8 @@ def sao_loop(n=0):
             t0 = _t.time()
             kind = job.get("kind") or "letters"     # 🆕 (Ari 11/13) 'statement' = a 2026-C map-number read, only when no letters wait
             try:
-                res = sao_read_statement(site, job) if kind == "statement" else sao_read_cert(site, job)
+                res = sao_read_statement(site, job) if kind == "statement" else \
+                      sao_read_dlc_img(site, job) if kind == "dlc_img" else sao_read_cert(site, job)
             except SaoBlocked as e:
                 if "timed out" in str(e):
                     # Ari 2026-10-02: a timeout pauses this reader 30 min and it restarts by itself; a second timeout
@@ -10674,7 +10732,7 @@ def sao_loop(n=0):
                 if SAO.get("careful"):
                     SAO["careful"] -= 1
                     if SAO["careful"] <= 0: SAO["pause_n"] = 0              # 20 good ones after a pause: back to normal
-            save_fn = "sao_statement_save" if kind == "statement" else "sao_save"
+            save_fn = "sao_statement_save" if kind == "statement" else "dlc_img_save" if kind == "dlc_img" else "sao_save"
             try:
                 _fz_rpc(save_fn, {"p": res})
             except Exception as e:
@@ -11707,19 +11765,30 @@ def _lr_detail(pg, bookpage, doc=None):
     """The index boxes for the paper at 'BOOK @ PAGE' + its image id (one Book & Page search + one click)."""
     b, pgno = _idx2_bp(bookpage)
     if not b: return None, None
-    rows = [r for r in _idx2_search(pg, 2, {"txtBook": b, "txtPage": pgno}, "txtPage") if _idx2_bp(r["bookpage"]) == (b, pgno)]
+    pg._fz_quick = True        # one search + one click, as described above (the older layout clicked every row: ~15 more visits)
+    try: found = _idx2_search(pg, 2, {"txtBook": b, "txtPage": pgno}, "txtPage", max_pages=1)
+    finally: pg._fz_quick = False
+    rows = [r for r in found if _idx2_bp(r["bookpage"]) == (b, pgno)]
     if doc: rows = [r for r in rows if r["doc"].upper() == doc.upper()] or rows
     if not rows: return None, None
-    prev = pg.evaluate(_IDX2_DETAIL)
-    pg.locator("#" + rows[0]["_rid"]).locator("td").nth(3).click()
-    det = prev
-    for _ in range(24):
-        pg.wait_for_timeout(250)
-        if pg.evaluate("() => (window.grdNames && grdNames.InCallback()) || grd.InCallback()"): continue
-        det = pg.evaluate(_IDX2_DETAIL)
-        if det != prev and det.get("names"): break
-    det["names"] = [" ".join(x for x in n if x) for n in det.get("names") or []]
-    return det, rows[0].get("image_id")
+    # 12/25: when the site did not react to the click, the boxes still showed the lease read BEFORE this one. Now the boxes
+    # must have changed AND name this lease's own people; else another line of the same lease is clicked, else it is refused.
+    norm = lambda t: _re_re.sub(r"[^A-Z0-9]", "", (t or "").upper())
+    same = [r for r in rows if r["instrument"] == rows[0]["instrument"]]
+    want = [norm(r.get("name")) for r in same if len(norm(r.get("name"))) >= 3]
+    prev, tries = pg.evaluate(_IDX2_DETAIL), same[:3] + same[:1]
+    for r in tries:
+        pg.locator("#" + r["_rid"]).locator("td").nth(3).click()
+        for _ in range(24):
+            pg.wait_for_timeout(250)
+            if pg.evaluate("() => (window.grdNames && grdNames.InCallback()) || grd.InCallback()"): continue
+            det = pg.evaluate(_IDX2_DETAIL)
+            if det == prev or not det.get("names"): continue
+            shown = [norm(" ".join(x for x in n if x)) for n in det["names"]]
+            if want and not any(w in x or (len(x) >= 8 and x in w) for w in want for x in shown): continue
+            det["names"] = [" ".join(x for x in n if x) for n in det["names"]]
+            return det, rows[0].get("image_id")
+    raise RuntimeError("the county page kept showing another paper's details")
 
 
 _LR_NUM = r"[0-9]{1,4}[A-Z]?"
@@ -11970,6 +12039,15 @@ def lease_read_loop(worker=0, workers=1):
                             o = {"status": "queued", "error": "AI paused (spending limit)"}
                         except Exception as e:
                             o = {"status": "failed", "error": str(e)[:250]}
+                            if "crash" in str(e).lower() or "closed" in str(e).lower():
+                                # 12/25: one lease crashed the page and every lease after it failed too - start a fresh page
+                                try: ctx.close()
+                                except Exception: pass
+                                try:
+                                    ctx = browser.new_context(viewport={"width": 1280, "height": 900}, ignore_https_errors=True)
+                                    pg = ctx.new_page(); _idx2_open(pg, county, url)
+                                except Exception as e2:
+                                    print(f"[lease-read] {county}: no fresh page: {str(e2)[:120]}", flush=True)
                         _fz_rpc("og_lease_read_save", {"p_county": county, "p_instrument": j["instrument"], "p_status": o.get("status"),
                                                        "p_detail": o.get("detail"), "p_read": o.get("read"), "p_descr": o.get("descr"),
                                                        "p_lat": o.get("lat"), "p_lng": o.get("lng"), "p_radius": o.get("radius"),
